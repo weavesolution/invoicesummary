@@ -1,7 +1,7 @@
 /* Invoice Summariser - service worker
    On every release: change VERSION here AND APP_VERSION in index.html.
    A changed VERSION makes installed copies show the "Update" button. */
-const VERSION = '1.1.0';
+const VERSION = '1.2.0';
 const CACHE = 'invsum-' + VERSION;
 const RUNTIME = 'invsum-runtime';           // fonts + logo, kept across versions
 const SHELL = ['./', './index.html', './manifest.json', './images/icon-192.png', './images/icon-512.png'];

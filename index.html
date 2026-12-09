@@ -454,6 +454,99 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     },
   });
 
+
+  /* ======================================================================
+     DESIGN 2 : Global Dates Trading "GST INVOICE" (Bill From layout)
+     (columns: S.N. | ITEM CODE | ITEM NAME | HSN CODE | QUANTITY | UNIT | PRICE/UNIT | TOTAL AMOUNT (Rs.))
+     - no PACKING column: the UNIT (KG, BOX...) is used as Packaging
+     - "Add : GST 2.50%" is the State GST (read as SGST), same as design 1
+     - the bill prints the GST total against "Total Taxable Amount", so that
+       figure is only used when it really equals Total Amount - Discount
+     ====================================================================== */
+  register({
+    id: 'global-dates-v2',
+    name: 'Global Dates Trading - GST Invoice (Bill From)',
+    detect(doc) {
+      const all = doc.pages.flatMap((p) => p.items.map((i) => i.str));
+      const has = (re) => all.some((s) => re.test(s));
+      return has(/^QUANTITY$/) && has(/^PRICE\/UNIT$/) && has(/^Total Taxable Amount$/) && has(/^Total Invoice Value$/) && has(/^Add : CGST/);
+    },
+    parse(doc) {
+      const p1 = doc.pages[0];
+      const out = { items: [], totals: {} };
+
+      // right-hand block (seller) starts at the GSTIN / Mail ID / Contacts labels
+      const rightLbl = p1.items.filter((i) => /^(Mail ID|Contacts)$/.test(i.str)).map((i) => i.x);
+      const splitX = rightLbl.length ? Math.min.apply(null, rightLbl) - 4 : 290;
+
+      out.invoiceNo = joinStr(rightOf(p1, find(p1, /^Invoice No$/, { xmax: 120 }), splitX));
+      out.date = joinStr(rightOf(p1, find(p1, /^Invoice Date$/, { xmax: 120 }), splitX));
+      out.customer = joinStr(rightOf(p1, find(p1, /^Customer Name$/, { xmax: 120 }), splitX));
+      out.customerGstin = joinStr(rightOf(p1, find(p1, /^GSTIN$/, { xmax: splitX }), splitX)).replace(/\s+/g, '').toUpperCase();
+      out.sellerGstin = joinStr(rightOf(p1, find(p1, /^GSTIN$/, { xmin: splitX }))).replace(/\s+/g, '').toUpperCase();
+
+      // item rows (may continue over several pages)
+      for (const page of doc.pages) {
+        const stop = page.items.filter((i) => /^(Amount in Words|Total Amount)/.test(i.str) && i.x > 30).map((i) => i.y);
+        const tableEnd = stop.length ? Math.min.apply(null, stop) - 2 : page.height;
+        const hdr = find(page, /^ITEM NAME$/);
+        if (!hdr) continue;
+        const tableStart = hdr.y + 10;
+
+        const rowsY = [];
+        page.items.filter((i) => i.x < 70 && /^\d{1,3}$/.test(i.str) && i.y > tableStart && i.y < tableEnd)
+          .sort((a, b) => a.y - b.y).forEach((i) => { if (!rowsY.some((y) => Math.abs(y - i.y) < 4)) rowsY.push(i.y); });
+
+        rowsY.forEach((y, idx) => {
+          const cells = sameLine(page, y);
+          const iH = cells.findIndex((c, k) => k >= 2 && /^\d{4,8}$/.test(c.str));
+          const sn = cells[0].str;
+          if (iH < 0) { out.items.push({ _bad: true, sn, raw: joinStr(cells) }); return; }
+          let nameStart = 1, code = '';
+          if (/^\d+$/.test(cells[1].str) && iH >= 3) { code = cells[1].str; nameStart = 2; }
+          let name = joinStr(cells.slice(nameStart, iH));
+          const after = cells.slice(iH + 1); // qty, unit..., price, amount
+          if (after.length < 3) { out.items.push({ _bad: true, sn, raw: joinStr(cells) }); return; }
+          const amount = after[after.length - 1].str;
+          const rate = after[after.length - 2].str;
+          const qty = after[0].str;
+          const unit = joinStr(after.slice(1, after.length - 2));
+          const nextY = rowsY[idx + 1] !== undefined ? rowsY[idx + 1] : tableEnd;
+          page.items.filter((i) => i.y > y + 6 && i.y < nextY - 4 && i.x >= cells[nameStart].x - 4 && i.x < cells[iH].x - 4)
+            .sort((a, b) => a.y - b.y || a.x - b.x).forEach((i) => { name += ' ' + i.str; });
+          out.items.push({ sn, code, name, hsn: cells[iH].str, packing: unit, qty: num(qty), rate: num(rate), amount: num(amount) });
+          out.checkRate = true; // QUANTITY x PRICE/UNIT = TOTAL AMOUNT on this design
+        });
+      }
+
+      // totals block (right side, label -> right-most value on the same line)
+      const val = (re) => {
+        for (const page of doc.pages) {
+          const lbl = find(page, re, { xmin: 250 });
+          if (lbl) {
+            const r = rightOf(page, lbl).filter((i) => i.x > lbl.x + lbl.w + 20);
+            return r.length ? num(r[r.length - 1].str) : 0;
+          }
+        }
+        return NaN;
+      };
+      const totalAmount = val(/^Total Amount$/);
+      const discount = val(/^Discount$/);
+      const printedTaxable = val(/^Total Taxable Amount$/);
+      const fitsTaxable = !isNaN(printedTaxable) && Math.abs(printedTaxable - (totalAmount - (isNaN(discount) ? 0 : discount))) <= 1;
+      out.totals = {
+        totalAmount,
+        discount,
+        taxable: fitsTaxable ? printedTaxable : NaN,
+        sgst: val(/^Add : GST/),
+        cgst: val(/^Add : CGST/),
+        igst: val(/^Add : IGST/),
+        invoiceValue: val(/^Total Invoice Value$/),
+      };
+      return out;
+    },
+  });
+
   /* ---------- run the right parser ---------- */
   function parseDocument(doc) {
     for (const p of parsers) {
@@ -490,6 +583,12 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     const items = inv.items.filter((i) => !i._bad);
     items.forEach((i) => {
       if (isNaN(i.amount) || isNaN(i.qty)) err.push('Item ' + i.sn + ' has an unreadable qty/amount');
+      else if (inv.checkRate && !isNaN(i.rate) && i.rate > 0) {
+        // a rate printed in whole rupees can be off by up to 50 paise per unit
+        const rTol = Number.isInteger(i.rate) ? Math.abs(i.qty) * 0.5 + 1 : 1;
+        const calc = i.qty * i.rate;
+        if (Math.abs(calc - i.amount) > rTol) warn.push('Item ' + i.sn + ': Qty ' + i.qty + ' x Rate ' + i.rate + ' = ' + calc.toFixed(2) + ' but amount is ' + i.amount.toFixed(2));
+      }
     });
     ['totalAmount', 'invoiceValue'].forEach((k) => { if (isNaN(T[k])) err.push('Printed ' + k + ' not found'); });
 
@@ -498,6 +597,15 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     const registered = !!gst;
     if (!registered) gst = 'non-registered';
     else if (!GSTIN_RE.test(gst)) warn.push('Customer GSTIN "' + gst + '" does not look like a valid GSTIN');
+
+    const cg = nz(T.cgst), sg = nz(T.sgst), ig = nz(T.igst);
+    if (Math.abs(cg - sg) > 0.02) warn.push('CGST (' + cg.toFixed(2) + ') and SGST (' + sg.toFixed(2) + ') should be equal');
+    const seller = inv.sellerGstin || '';
+    if (registered && GSTIN_RE.test(gst) && GSTIN_RE.test(seller)) {
+      const sameState = gst.slice(0, 2) === seller.slice(0, 2);
+      if (sameState && ig > 0) warn.push('Customer and seller are in the same state (code ' + gst.slice(0, 2) + ') but IGST is charged; expected CGST + SGST');
+      if (!sameState && (cg > 0 || sg > 0)) warn.push('Customer (state ' + gst.slice(0, 2) + ') and seller (state ' + seller.slice(0, 2) + ') are in different states but CGST/SGST is charged; expected IGST');
+    }
 
     const discount = nz(T.discount);
     const gross = items.reduce((s, i) => s + nz(i.amount), 0);
@@ -565,6 +673,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       summary: {
         invoiceNo: rows.length ? rows[0].invoiceNo : inv.invoiceNo,
         date: inv.date,
+        sellerGstin: inv.sellerGstin || '',
         customer: inv.customer,
         gst: gst,
         registered,
@@ -900,15 +1009,17 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     entries.forEach((e) => {
       if (!e.parsed) return;
       e.result = InvoiceCore.normalise(e.parsed, { tieToInvoiceValue: tie.checked });
-      const no = String(e.result.summary.invoiceNo);
-      if (e.result.rows.length && seen.has(no)) {
+      const sm = e.result.summary;
+      const no = String(sm.invoiceNo);
+      const key = [sm.sellerGstin, no, sm.date].join('|');
+      if (e.result.rows.length && seen.has(key)) {
         e.duplicate = true;
         e.state = 'error';
-        e.message = 'Invoice ' + no + ' was already added - skipped.';
+        e.message = 'Invoice ' + no + (sm.date ? ' dated ' + sm.date : '') + ' was already added - skipped.';
       } else {
         e.duplicate = false;
         e.bad = e.result.rows.some((r) => ['qty', 'amount', 'discount', 'cgst', 'sgst', 'igst', 'total'].some((k) => typeof r[k] !== 'number' || isNaN(r[k])));
-        seen.add(no);
+        seen.add(key);
         e.state = e.result.status;
         e.message = e.result.errors.concat(e.result.warnings).join(' ');
       }
@@ -1021,7 +1132,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
    On every release: change APP_VERSION here AND VERSION in sw.js. */
 (function () {
   'use strict';
-  const APP_VERSION = '1.1.0';
+  const APP_VERSION = '1.2.0';
   const $ = (id) => document.getElementById(id);
   const about = $('about'), status = $('aboutStatus');
   $('appVer').textContent = APP_VERSION;
