@@ -1,7 +1,7 @@
 /* Invoice Summariser - service worker
    On every release: change VERSION here AND APP_VERSION in index.html.
    A changed VERSION makes installed copies show the "Update" button. */
-const VERSION = '1.2.0';
+const VERSION = '1.2.1';
 const CACHE = 'invsum-' + VERSION;
 const RUNTIME = 'invsum-runtime';           // fonts + logo, kept across versions
 const SHELL = ['./', './index.html', './manifest.json', './images/icon-192.png', './images/icon-512.png'];
@@ -30,8 +30,10 @@ self.addEventListener('fetch', (e) => {
   if (req.method !== 'GET') return;
   const url = new URL(req.url);
 
-  // the app page: cached copy first (instant, works offline), network as fallback
-  if (req.mode === 'navigate') {
+  // the app page: cached copy first (instant, works offline), network as fallback.
+  // Only for the app's own address - other pages/files in the folder load normally.
+  const scopePath = new URL(self.registration.scope).pathname;
+  if (req.mode === 'navigate' && (url.pathname === scopePath || url.pathname === scopePath + 'index.html')) {
     e.respondWith(caches.open(CACHE).then((c) =>
       c.match('./index.html').then((hit) => hit || c.match('./')).then((hit) => hit || fetch(req))
     ).catch(() => fetch(req)));
